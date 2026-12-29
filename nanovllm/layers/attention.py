@@ -4,6 +4,7 @@ import triton
 import triton.language as tl
 
 from flash_attn import flash_attn_varlen_func, flash_attn_with_kvcache
+from nanovllm.layers.fp8_kv import fp8_paged_attention, store_fp8_kv
 from nanovllm.utils.context import get_context
 
 
@@ -55,11 +56,18 @@ class Attention(nn.Module):
         self.scale = scale
         self.num_kv_heads = num_kv_heads
         self.k_cache = self.v_cache = torch.tensor([])
+        self.k_scale = self.v_scale = None
 
     def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor):
         context = get_context()
         k_cache, v_cache = self.k_cache, self.v_cache
-        if k_cache.numel() and v_cache.numel():
+        if k_cache.dtype == torch.float8_e4m3fn:
+            store_fp8_kv(k, v, k_cache, v_cache, self.k_scale, self.v_scale, context.slot_mapping)
+            if not context.is_prefill or context.block_tables is not None:
+                return fp8_paged_attention(
+                    q, k_cache, v_cache, self.k_scale, self.v_scale, context, self.scale,
+                )
+        elif k_cache.numel() and v_cache.numel():
             store_kvcache(k, v, k_cache, v_cache, context.slot_mapping)
         if context.is_prefill:
             if context.block_tables is not None:    # prefix cache

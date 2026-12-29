@@ -23,20 +23,35 @@ class ModelRunner:
         self.rank = rank
         self.event = event
 
-        dist.init_process_group("nccl", "tcp://localhost:2333", world_size=self.world_size, rank=rank)
         torch.cuda.set_device(rank)
+        if config.kv_cache_dtype == "fp8" and torch.cuda.get_device_capability(rank) < (8, 9):
+            raise ValueError("E4M3 KV cache requires an NVIDIA GPU with compute capability 8.9 or later")
+        # Independent single-rank P/D workers must not compete for a rendezvous port.
+        if self.world_size == 1:
+            dist.init_process_group("nccl", store=dist.HashStore(), world_size=1, rank=0)
+        else:
+            dist.init_process_group("nccl", "tcp://localhost:2333", world_size=self.world_size, rank=rank)
         default_dtype = torch.get_default_dtype()
-        torch.set_default_dtype(hf_config.dtype)
-        torch.set_default_device("cuda")
-        self.model = Qwen3ForCausalLM(hf_config)
-        load_model(self.model, config.model)
-        self.sampler = Sampler()
-        self.warmup_model()
-        self.allocate_kv_cache()
-        if not self.enforce_eager:
-            self.capture_cudagraph()
-        torch.set_default_device("cpu")
-        torch.set_default_dtype(default_dtype)
+        try:
+            torch.set_default_dtype(hf_config.dtype)
+            with torch.device("cuda"):
+                if hf_config.model_type == "smallthinker":
+                    from nanovllm.models.smallthinker import SmallThinkerForCausalLM
+                    self.model = SmallThinkerForCausalLM(config)
+                else:
+                    self.model = Qwen3ForCausalLM(hf_config, enable_fused_qk_rope=config.enable_fused_qk_rope)
+                load_model(self.model, config.model)
+                self.sampler = Sampler()
+                self.warmup_model()
+                self.allocate_kv_cache()
+                if not self.enforce_eager:
+                    self.capture_cudagraph()
+        except Exception:
+            reset_context()
+            dist.destroy_process_group()
+            raise
+        finally:
+            torch.set_default_dtype(default_dtype)
 
         if self.world_size > 1:
             if rank == 0:
@@ -109,15 +124,30 @@ class ModelRunner:
         current = torch.cuda.memory_stats()["allocated_bytes.all.current"]
         num_kv_heads = hf_config.num_key_value_heads // self.world_size
         head_dim = getattr(hf_config, "head_dim", hf_config.hidden_size // hf_config.num_attention_heads)
-        block_bytes = 2 * hf_config.num_hidden_layers * self.block_size * num_kv_heads * head_dim * hf_config.dtype.itemsize
-        config.num_kvcache_blocks = int(total * config.gpu_memory_utilization - used - peak + current) // block_bytes
-        assert config.num_kvcache_blocks > 0
-        self.kv_cache = torch.empty(2, hf_config.num_hidden_layers, config.num_kvcache_blocks, self.block_size, num_kv_heads, head_dim)
+        fp8 = config.kv_cache_dtype == "fp8"
+        dtype = torch.float8_e4m3fn if fp8 else hf_config.dtype
+        # Each K/V vector is accompanied by one FP16 scale in the quantized pool.
+        vector_bytes = head_dim * dtype.itemsize + (torch.float16.itemsize if fp8 else 0)
+        block_bytes = 2 * hf_config.num_hidden_layers * self.block_size * num_kv_heads * vector_bytes
+        self.kv_block_bytes = block_bytes
+        capacity = int(total * config.gpu_memory_utilization - used - peak + current) // block_bytes
+        # A positive limit fixes the KV pool across A/B runs even if free memory changes.
+        if config.num_kvcache_blocks > 0:
+            capacity = min(capacity, config.num_kvcache_blocks)
+        config.num_kvcache_blocks = capacity
+        if capacity <= 0:
+            raise RuntimeError("Insufficient GPU memory to allocate even one KV cache block")
+        shape = (2, hf_config.num_hidden_layers, capacity, self.block_size, num_kv_heads)
+        self.kv_cache = torch.empty(*shape, head_dim, dtype=dtype)
+        self.kv_scales = torch.empty(shape, dtype=torch.float16) if fp8 else None
         layer_id = 0
         for module in self.model.modules():
             if hasattr(module, "k_cache") and hasattr(module, "v_cache"):
                 module.k_cache = self.kv_cache[0, layer_id]
                 module.v_cache = self.kv_cache[1, layer_id]
+                if fp8:
+                    module.k_scale = self.kv_scales[0, layer_id]
+                    module.v_scale = self.kv_scales[1, layer_id]
                 layer_id += 1
 
     def prepare_block_tables(self, seqs: list[Sequence]):
@@ -127,6 +157,8 @@ class ModelRunner:
         return block_tables
 
     def prepare_prefill(self, seqs: list[Sequence]):
+        # In a mixed batch a decode row is a one-token query over its full KV history.
+        # Packing it here preserves row order for both the LM head and the sampler.
         input_ids = []
         positions = []
         cu_seqlens_q = [0]
@@ -213,11 +245,12 @@ class ModelRunner:
 
     def run(self, seqs: list[Sequence], is_prefill: bool) -> list[int]:
         input_ids, positions = self.prepare_prefill(seqs) if is_prefill else self.prepare_decode(seqs)
-        temperatures = self.prepare_sample(seqs) if self.rank == 0 else None
-        logits = self.run_model(input_ids, positions, is_prefill)
-        token_ids = self.sampler(logits, temperatures).tolist() if self.rank == 0 else None
-        reset_context()
-        return token_ids
+        try:
+            temperatures = self.prepare_sample(seqs) if self.rank == 0 else None
+            logits = self.run_model(input_ids, positions, is_prefill)
+            return self.sampler(logits, temperatures).tolist() if self.rank == 0 else None
+        finally:
+            reset_context()
 
     @torch.inference_mode()
     def capture_cudagraph(self):
@@ -231,7 +264,16 @@ class ModelRunner:
         context_lens = torch.zeros(max_bs, dtype=torch.int32)
         block_tables = torch.zeros(max_bs, max_num_blocks, dtype=torch.int32)
         outputs = torch.zeros(max_bs, hf_config.hidden_size)
-        self.graph_bs = [1, 2, 4, 8] + list(range(16, max_bs + 1, 16))
+        # Include an exact tail bucket, e.g. 10 when the sequence limit is 10.
+        self.graph_bs = [n for n in (1, 2, 4, 8) if n < max_bs]
+        self.graph_bs.extend(range(16, max_bs, 16))
+        self.graph_bs.append(max_bs)
+        if hf_config.model_type == "smallthinker" and config.moe_backend == "auto":
+            # Padding to the next bucket must not change a live batch's backend.
+            threshold = config.moe_direct_max_tokens
+            if 0 < threshold < max_bs and threshold not in self.graph_bs:
+                self.graph_bs.append(threshold)
+                self.graph_bs.sort()
         self.graphs = {}
         self.graph_pool = None
 

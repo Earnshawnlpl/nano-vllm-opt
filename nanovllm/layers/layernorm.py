@@ -8,13 +8,14 @@ class RMSNorm(nn.Module):
         self,
         hidden_size: int,
         eps: float = 1e-6,
+        preserve_rounding: bool = False,
     ) -> None:
         super().__init__()
         self.eps = eps
+        self.preserve_rounding = preserve_rounding
         self.weight = nn.Parameter(torch.ones(hidden_size))
 
-    @torch.compile
-    def rms_forward(
+    def rms_reference(
         self,
         x: torch.Tensor,
     ) -> torch.Tensor:
@@ -24,6 +25,8 @@ class RMSNorm(nn.Module):
         x.mul_(torch.rsqrt(var + self.eps))
         x = x.to(orig_dtype).mul_(self.weight)
         return x
+
+    rms_forward = torch.compile(rms_reference)
 
     @torch.compile
     def add_rms_forward(
@@ -45,6 +48,9 @@ class RMSNorm(nn.Module):
         residual: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         if residual is None:
+            # Inductor may eliminate the BF16 cast before weight multiplication.
+            if self.preserve_rounding:
+                return self.rms_reference(x)
             return self.rms_forward(x)
         else:
             return self.add_rms_forward(x, residual)

@@ -9,12 +9,14 @@ from nanovllm.config import Config
 from nanovllm.sampling_params import SamplingParams
 from nanovllm.engine.sequence import Sequence
 from nanovllm.engine.scheduler import Scheduler
-from nanovllm.engine.model_runner import ModelRunner
 
 
 class LLMEngine:
 
     def __init__(self, model, **kwargs):
+        # Allow standalone kernel benchmarks without loading the FlashAttention extension.
+        from nanovllm.engine.model_runner import ModelRunner
+
         config_fields = {field.name for field in fields(Config)}
         config_kwargs = {k: v for k, v in kwargs.items() if k in config_fields}
         config = Config(model, **config_kwargs)
@@ -30,11 +32,15 @@ class LLMEngine:
             self.events.append(event)
         self.model_runner = ModelRunner(config, 0, self.events)
         self.tokenizer = AutoTokenizer.from_pretrained(config.model, use_fast=True)
-        config.eos = self.tokenizer.eos_token_id
+        config.eos = (config.hf_config.eos_token_id if config.hf_config.model_type == "smallthinker"
+                      else self.tokenizer.eos_token_id)
         self.scheduler = Scheduler(config)
         atexit.register(self.exit)
 
     def exit(self):
+        if not hasattr(self, "model_runner"):
+            return
+        atexit.unregister(self.exit)
         self.model_runner.call("exit")
         del self.model_runner
         for p in self.ps:
@@ -70,6 +76,7 @@ class LLMEngine:
             self.add_request(prompt, sp)
         outputs = {}
         prefill_throughput = decode_throughput = 0.
+        varlen_label = "Prefill/Mixed" if self.scheduler.enable_mixed_batching else "Prefill"
         while not self.is_finished():
             t = perf_counter()
             output, num_tokens = self.step()
@@ -78,7 +85,7 @@ class LLMEngine:
             else:
                 decode_throughput = -num_tokens / (perf_counter() - t)
             pbar.set_postfix({
-                "Prefill": f"{int(prefill_throughput)}tok/s",
+                varlen_label: f"{int(prefill_throughput)}tok/s",
                 "Decode": f"{int(decode_throughput)}tok/s",
             })
             for seq_id, token_ids in output:
